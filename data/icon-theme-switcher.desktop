@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Icon Theme Switcher
+GenericName=Icon Theme Switcher
+Comment=Switch GNOME icon themes and folder colors
+Exec=@EXEC@
+Icon=preferences-desktop-theme
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+Keywords=icon;icons;theme;themes;folder;folders;color;colors;appearance;papirus;whitesur;colloid;nordzy;
+StartupNotify=true

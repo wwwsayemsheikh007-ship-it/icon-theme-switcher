@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+"""Icon Theme Switcher — a GTK4 picker for GNOME icon themes and folder colors.
+
+Usage:
+  icon-theme-switcher                    open the graphical picker
+  icon-theme-switcher --list             list installed icon themes
+  icon-theme-switcher --set THEME        apply an icon theme
+  icon-theme-switcher --colors THEME     list folder colors of a theme
+  icon-theme-switcher --set-color T C    set the folder color of a theme
+"""
+
+import argparse
+import configparser
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+__version__ = "1.0.0"
+
+APP_ID = "io.github.iconthemeswitcher.IconThemeSwitcher"
+SCHEMA = "org.gnome.desktop.interface"
+KEY = "icon-theme"
+
+PREVIEW_ICONS = [
+    "folder",
+    "folder-documents",
+    "firefox",
+    "org.gnome.Terminal",
+    "utilities-terminal",
+    "text-editor",
+    "user-home",
+]
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "icon-theme-switcher",
+)
+DATA_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "icon-theme-switcher",
+)
+STATE_FILE = os.path.join(CONFIG_DIR, "folder-colors.json")
+BACKUP_ROOT = os.path.join(DATA_DIR, "backups")
+
+# Themes where the shipped default folder color is known.
+KNOWN_DEFAULTS = {
+    "Papirus": "blue",
+    "Papirus-Dark": "blue",
+    "Papirus-Light": "blue",
+    "ePapirus": "blue",
+    "ePapirus-Dark": "blue",
+}
+NOT_COLORS = {"default", "gnome", "user", "stock", "folder", "system"}
+
+
+# ---------------------------------------------------------------- theme discovery
+
+
+def data_icon_dirs():
+    """All directories that can contain icon themes, user dirs first."""
+    home = os.path.expanduser("~")
+    xdg = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local/share")
+    dirs = [os.path.join(xdg, "icons"), os.path.join(home, ".icons")]
+    for base in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":"):
+        if base:
+            dirs.append(os.path.join(base, "icons"))
+    seen, out = set(), []
+    for d in dirs:
+        d = os.path.abspath(d)
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _dir_has_icons(directory):
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.endswith((".svg", ".png", ".xpm")):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def read_theme(path):
+    """Return theme info for an icon theme directory, or None if not an icon theme."""
+    index = os.path.join(path, "index.theme")
+    if not os.path.isfile(index):
+        return None
+
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read(index, encoding="utf-8")
+    except (configparser.Error, OSError):
+        return None
+    if not parser.has_section("Icon Theme"):
+        return None
+
+    raw_dirs = parser.get("Icon Theme", "Directories", fallback="") or ""
+    subdirs = [d.strip() for d in raw_dirs.split(",") if d.strip()]
+    if not subdirs:
+        return None
+    # Must actually contain icons. This filters out cursor themes (Bibata, ...).
+    if not any(_dir_has_icons(os.path.join(path, d)) for d in subdirs):
+        return None
+
+    return {
+        "id": os.path.basename(path),
+        "path": path,
+        "name": parser.get("Icon Theme", "Name", fallback=os.path.basename(path)).strip()
+        or os.path.basename(path),
+        "comment": parser.get("Icon Theme", "Comment", fallback="").strip(),
+    }
+
+
+def load_themes():
+    themes = {}
+    home = os.path.expanduser("~")
+    user_roots = {
+        os.path.abspath(
+            os.path.join(
+                os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local/share"),
+                "icons",
+            )
+        ),
+        os.path.abspath(os.path.join(home, ".icons")),
+    }
+    for base in data_icon_dirs():
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            path = os.path.join(base, entry)
+            if not os.path.isdir(path) or entry in themes:
+                continue
+            info = read_theme(path)
+            if info:
+                info["user"] = os.path.abspath(base) in user_roots
+                themes[entry] = info
+    return themes
+
+
+def current_theme():
+    try:
+        out = subprocess.run(
+            ["gsettings", "get", SCHEMA, KEY],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        return out.strip("'\"")
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def apply_theme(theme_id):
+    subprocess.run(["gsettings", "set", SCHEMA, KEY, theme_id], check=True)
+
+
+def theme_paintables(theme):
+    """Icon paintables from one specific theme, for the preview."""
+    icon_theme = Gtk.IconTheme()
+    icon_theme.set_search_path(data_icon_dirs())
+    icon_theme.set_theme_name(theme["id"])
+
+    paintables = []
+    for name in PREVIEW_ICONS:
+        paintable = icon_theme.lookup_icon(
+            name, None, 48, 1, Gtk.TextDirection.NONE, Gtk.IconLookupFlags(0)
+        )
+        if paintable is not None:
+            paintables.append(paintable)
+        if len(paintables) == 4:
+            break
+    return paintables
+
+
+# ------------------------------------------------------------- folder color support
+
+
+def _load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    temporary = STATE_FILE + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+    os.replace(temporary, STATE_FILE)
+
+
+def _dir_rank(path):
+    score = 1000 if "scalable" in path else 0
+    numbers = [int(part) for part in re.split(r"[/@x]+", path) if part.isdigit()]
+    return score + (max(numbers) if numbers else 0)
+
+
+def _dedupe_dirs(dirs):
+    """Collapse directories that are symlinks to the same real folder set."""
+    unique = {}
+    for path, mapping in dirs.items():
+        real = os.path.realpath(path)
+        candidate = (0 if path == real else 1, len(path))
+        if real not in unique or candidate < unique[real][0]:
+            unique[real] = (candidate, path, mapping)
+    return {path: mapping for _, path, mapping in unique.values()}
+
+
+def _scan_folder_colors(theme):
+    """Detect whether a theme ships switchable folder colors.
+
+    Two known layouts:
+      families  -> Papirus/Suru++: folder-<color>-documents.svg + folder-<color>.svg
+      prefixed  -> WhiteSur/Colloid/Nordzy: <color>-folder-documents.svg + <color>-folder.svg
+    """
+    root = theme["path"]
+    families = {}
+    prefixed = {}
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        depth = 0 if dirpath == root else os.path.relpath(dirpath, root).count(os.sep) + 1
+        if depth >= 3:
+            dirnames[:] = []
+
+        names = set(filenames)
+        here_families = {}
+        here_prefixed = {}
+
+        for name in filenames:
+            match = re.fullmatch(r"folder-([a-z0-9][a-z0-9-]*)-documents\.svg", name)
+            if match:
+                color = match.group(1)
+                if f"folder-{color}.svg" in names:
+                    here_families[color] = os.path.join(dirpath, f"folder-{color}.svg")
+                continue
+
+            match = re.fullmatch(r"([a-z][a-z0-9]*)-folder\.svg", name)
+            if match:
+                color = match.group(1)
+                if color in NOT_COLORS:
+                    continue
+                if f"{color}-folder-documents.svg" in names:
+                    here_prefixed[color] = os.path.join(dirpath, name)
+
+        if here_families:
+            families[dirpath] = here_families
+        elif here_prefixed:
+            prefixed[dirpath] = here_prefixed
+
+    if families:
+        adapter, dirs = "families", _dedupe_dirs(families)
+    elif prefixed:
+        adapter, dirs = "prefixed", _dedupe_dirs(prefixed)
+    else:
+        return None
+
+    colors = sorted({color for mapping in dirs.values() for color in mapping})
+    primary = max(dirs, key=_dir_rank)
+    previews = {
+        color: next(
+            (dirs[d][color] for d in sorted(dirs, key=_dir_rank, reverse=True) if color in dirs[d]),
+            None,
+        )
+        for color in colors
+    }
+    return {
+        "adapter": adapter,
+        "dirs": dirs,
+        "primary": primary,
+        "colors": colors,
+        "previews": previews,
+    }
+
+
+def _linked_color(folder_path, adapter):
+    try:
+        if not os.path.islink(folder_path):
+            return None
+        target = os.path.basename(os.readlink(folder_path))
+    except OSError:
+        return None
+    if adapter == "families":
+        match = re.fullmatch(r"folder-(.+)\.svg", target)
+    else:
+        match = re.fullmatch(r"(.+)-folder\.svg", target)
+    return match.group(1) if match else None
+
+
+def _detected_current(scan):
+    for directory in sorted(scan["dirs"], key=_dir_rank, reverse=True):
+        color = _linked_color(os.path.join(directory, "folder.svg"), scan["adapter"])
+        if color in scan["colors"]:
+            return color
+    return "default"
+
+
+def _backup_file(state_id, relpath):
+    return os.path.join(BACKUP_ROOT, state_id, "files", relpath)
+
+
+def _state_id(theme, info):
+    """State key shared by themes that reuse the same folder artwork directory."""
+    real_primary = os.path.realpath(info["primary"])
+    owner, owner_length = None, -1
+    for other in load_themes().values():
+        root = os.path.realpath(other["path"])
+        if (real_primary == root or real_primary.startswith(root + os.sep)) and len(root) > owner_length:
+            owner, owner_length = other["id"], len(root)
+    if owner:
+        return owner
+    return os.path.basename(os.path.dirname(os.path.dirname(real_primary))) or theme["id"]
+
+
+def folder_color_info(theme):
+    """Return folder-color information for a theme, or None if unsupported."""
+    scan = _scan_folder_colors(theme)
+    if scan is None:
+        return None
+
+    state = _load_state()
+    state_id = _state_id(theme, scan)
+    st = state.get(state_id, {})
+    current = _detected_current(scan)
+    colors = scan["colors"]
+
+    default = None
+    if scan["adapter"] == "families":
+        default = st.get("default")
+        if default not in colors:
+            default = KNOWN_DEFAULTS.get(theme["id"])
+        if default not in colors:
+            default = current if current in colors else None
+        if default not in colors:
+            default = "blue" if "blue" in colors else ("white" if "white" in colors else colors[0])
+
+    primary = scan["primary"]
+    default_preview = os.path.join(primary, "folder.svg")
+    if scan["adapter"] == "families" and default in scan["dirs"].get(primary, {}):
+        default_preview = scan["dirs"][primary][default]
+    else:
+        primary_rel = os.path.relpath(default_preview, theme["path"])
+        backup = _backup_file(state_id, primary_rel)
+        if os.path.isfile(backup):
+            default_preview = backup
+
+    return {
+        "adapter": scan["adapter"],
+        "colors": colors,
+        "dirs": scan["dirs"],
+        "primary": primary,
+        "previews": scan["previews"],
+        "current": current,
+        "default": default,
+        "default_preview": default_preview,
+        "state_id": state_id,
+    }
+
+
+def _pretty_color(color):
+    return " ".join(part.capitalize() for part in re.split(r"[-_]", color))
+
+
+def _replace_with_link(source, target):
+    if os.path.lexists(target):
+        os.unlink(target)
+    os.symlink(os.path.basename(source), target)
+
+
+def _apply_family_color(info, color):
+    modified = []
+    for directory, mapping in info["dirs"].items():
+        if color not in mapping:
+            continue
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            base = re.fullmatch(r"(folder|user)-" + re.escape(color) + r"\.svg", entry.name)
+            if base:
+                target_name = base.group(1) + ".svg"
+            else:
+                match = re.fullmatch(
+                    r"(folder|user)-" + re.escape(color) + r"-(.+)\.svg", entry.name
+                )
+                if not match:
+                    continue
+                target_name = f"{match.group(1)}-{match.group(2)}.svg"
+            _replace_with_link(entry.path, os.path.join(directory, target_name))
+            modified.append(directory)
+    return modified
+
+
+def _backup_target(theme, state_id, state, relpath):
+    st = state.setdefault(state_id, {})
+    backups = st.setdefault("backups", {})
+    if relpath in backups:
+        return
+    target = os.path.join(theme["path"], relpath)
+    if not os.path.lexists(target):
+        return
+    if os.path.islink(target):
+        backups[relpath] = {"kind": "symlink", "target": os.readlink(target)}
+    else:
+        destination = _backup_file(state_id, relpath)
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        shutil.copy2(target, destination)
+        backups[relpath] = {"kind": "file"}
+
+
+def _restore_prefixed(theme, state_id, state):
+    st = state.get(state_id, {})
+    for relpath, record in st.get("backups", {}).items():
+        target = os.path.join(theme["path"], relpath)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.lexists(target):
+            os.unlink(target)
+        if record.get("kind") == "symlink":
+            os.symlink(record["target"], target)
+        else:
+            shutil.copy2(_backup_file(state_id, relpath), target)
+
+
+def _apply_prefixed_color(theme, info, color, state_id, state):
+    # Put the original files back first so colors never get mixed.
+    _restore_prefixed(theme, state_id, state)
+    modified = []
+    for directory in info["dirs"]:
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name == f"{color}-folder.svg":
+                target_name = "folder.svg"
+            else:
+                match = re.fullmatch(
+                    re.escape(color) + r"-(folder|user)-(.+)\.svg", entry.name
+                )
+                if not match:
+                    continue
+                target_name = f"{match.group(1)}-{match.group(2)}.svg"
+
+            target = os.path.join(directory, target_name)
+            if not os.path.lexists(target) or os.path.basename(target) == entry.name:
+                continue
+            relpath = os.path.relpath(target, theme["path"])
+            _backup_target(theme, state_id, state, relpath)
+            _replace_with_link(entry.path, target)
+            modified.append(directory)
+    return modified
+
+
+def _update_caches(theme, modified_dirs):
+    if shutil.which("gtk-update-icon-cache") is None:
+        return
+    real_modified = {os.path.realpath(d) for d in modified_dirs}
+    targets = {theme["path"]}
+
+    for other in load_themes().values():
+        try:
+            children = list(os.scandir(other["path"]))
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir():
+                continue
+            real = os.path.realpath(child.path)
+            for changed in real_modified:
+                if changed == real or changed.startswith(real + os.sep):
+                    targets.add(other["path"])
+                    break
+
+    for path in targets:
+        subprocess.run(
+            ["gtk-update-icon-cache", "-qf", path],
+            capture_output=True,
+        )
+
+
+def apply_folder_color(theme, color):
+    info = folder_color_info(theme)
+    if info is None:
+        raise ValueError(f"{theme['name']} has no switchable folder colors")
+
+    state = _load_state()
+    state_id = info["state_id"]
+    st = state.setdefault(state_id, {})
+
+    if info["adapter"] == "families":
+        default = info["default"] or info["colors"][0]
+        st.setdefault("default", default)
+        if color == "default":
+            color = st["default"]
+        if color not in info["colors"]:
+            raise ValueError(f"Unknown color: {color}")
+        modified = _apply_family_color(info, color)
+    else:
+        if color == "default":
+            _restore_prefixed(theme, state_id, state)
+            _save_state(state)
+            _update_caches(theme, [info["primary"]])
+            return
+        if color not in info["colors"]:
+            raise ValueError(f"Unknown color: {color}")
+        modified = _apply_prefixed_color(theme, info, color, state_id, state)
+
+    _save_state(state)
+    _update_caches(theme, modified)
+
+
+# ------------------------------------------------------------------------ widgets
+
+CSS = b"""
+.title { font-weight: 700; }
+.subtitle { font-size: 0.82em; opacity: 0.7; }
+.section-title { font-weight: 700; }
+.colorbar { background-color: rgba(128, 128, 128, 0.06); }
+
+button.card {
+    padding: 12px 10px;
+    border-radius: 14px;
+    border: 2px solid transparent;
+    background-color: rgba(128, 128, 128, 0.10);
+    background-image: none;
+    box-shadow: none;
+    transition: background-color 120ms ease;
+}
+button.card:hover { background-color: rgba(128, 128, 128, 0.18); }
+button.card.active {
+    border-color: #3584e4;
+    background-color: rgba(53, 132, 228, 0.16);
+}
+.badge {
+    background-color: #3584e4;
+    color: #ffffff;
+    border-radius: 999px;
+    padding: 1px 9px;
+    font-size: 0.72em;
+    font-weight: 600;
+}
+button.swatch {
+    padding: 4px;
+    border-radius: 10px;
+    border: 2px solid transparent;
+    background-color: rgba(128, 128, 128, 0.10);
+    background-image: none;
+    box-shadow: none;
+}
+button.swatch:hover { background-color: rgba(128, 128, 128, 0.20); }
+button.swatch.active {
+    border-color: #3584e4;
+    background-color: rgba(53, 132, 228, 0.20);
+}
+"""
+
+
+class ThemeCard(Gtk.Button):
+    def __init__(self, theme, on_pick):
+        super().__init__()
+        self.theme = theme
+        self.add_css_class("card")
+        self.set_tooltip_text(theme["path"])
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.set_child(box)
+
+        self.preview = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        self.preview.set_size_request(-1, 42)
+        box.append(self.preview)
+
+        self.images = []
+        for _ in range(4):
+            image = Gtk.Image()
+            image.set_pixel_size(36)
+            image.set_visible(False)
+            self.preview.append(image)
+            self.images.append(image)
+
+        label = Gtk.Label(label=theme["name"])
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_max_width_chars(16)
+        label.set_halign(Gtk.Align.CENTER)
+        label.set_tooltip_text(theme["name"])
+        box.append(label)
+
+        self.badge = Gtk.Label(label="Active")
+        self.badge.add_css_class("badge")
+        self.badge.set_halign(Gtk.Align.CENTER)
+        self.badge.set_visible(False)
+        box.append(self.badge)
+
+        self.connect("clicked", lambda *_: on_pick(self.theme))
+
+    def set_preview(self, paintables):
+        if not paintables:
+            fallback = Gtk.Image.new_from_icon_name("folder")
+            fallback.set_pixel_size(36)
+            self.preview.append(fallback)
+            return
+        for image, paintable in zip(self.images, paintables):
+            image.set_from_paintable(paintable)
+            image.set_visible(True)
+
+    def set_active(self, active):
+        if active:
+            self.add_css_class("active")
+        else:
+            self.remove_css_class("active")
+        self.badge.set_visible(active)
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Icon Themes")
+        self.set_default_size(940, 700)
+        self.set_size_request(640, 480)
+        self.set_icon_name("preferences-desktop-theme")
+
+        self.cards = []
+        self.theme_by_id = {}
+        self.current = current_theme()
+        self.show_system = False
+        self.generation = 0
+
+        header = Gtk.HeaderBar()
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+
+        title = Gtk.Label(label="Icon Themes")
+        title.add_css_class("title")
+        self.subtitle = Gtk.Label()
+        self.subtitle.add_css_class("subtitle")
+        title_box.append(title)
+        title_box.append(self.subtitle)
+        header.set_title_widget(title_box)
+
+        refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        refresh.set_tooltip_text("Rescan installed icon themes")
+        refresh.connect("clicked", lambda *_: self.rebuild())
+        header.pack_start(refresh)
+
+        open_dir = Gtk.Button.new_from_icon_name("folder-open-symbolic")
+        open_dir.set_tooltip_text("Open the icon theme folder (drop new themes here)")
+        open_dir.connect("clicked", self._open_theme_folder)
+        header.pack_end(open_dir)
+
+        self.all_toggle = Gtk.ToggleButton(label="All themes")
+        self.all_toggle.set_tooltip_text("Also show system-wide themes (Adwaita, Yaru, …)")
+        self.all_toggle.connect("toggled", self._on_all_toggled)
+        header.pack_end(self.all_toggle)
+        self.set_titlebar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(root)
+
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_vexpand(True)
+        root.append(self.scroller)
+
+        root.append(Gtk.Separator())
+
+        self.colorbar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.colorbar.add_css_class("colorbar")
+        self.colorbar.set_margin_top(10)
+        self.colorbar.set_margin_bottom(10)
+        self.colorbar.set_margin_start(16)
+        self.colorbar.set_margin_end(16)
+        root.append(self.colorbar)
+
+        color_header = Gtk.Box(spacing=10)
+        color_title = Gtk.Label(label="Folder color")
+        color_title.add_css_class("section-title")
+        color_title.set_halign(Gtk.Align.START)
+        self.color_theme = Gtk.Label()
+        self.color_theme.add_css_class("subtitle")
+        color_header.append(color_title)
+        color_header.append(self.color_theme)
+        self.colorbar.append(color_header)
+
+        self.color_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.colorbar.append(self.color_content)
+
+        self.escape = Gtk.EventControllerKey()
+        self.escape.connect("key-pressed", self._on_key)
+        self.add_controller(self.escape)
+
+        self.rebuild()
+
+    # -- building ------------------------------------------------------------
+
+    def _open_theme_folder(self, *_):
+        folder = os.path.join(
+            os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+            "icons",
+        )
+        os.makedirs(folder, exist_ok=True)
+        Gio.AppInfo.launch_default_for_uri("file://" + folder, None)
+
+    def _on_key(self, _controller, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def _on_all_toggled(self, button):
+        self.show_system = button.get_active()
+        self.rebuild()
+
+    def rebuild(self):
+        self.current = current_theme()
+        all_themes = load_themes()
+        self.theme_by_id = all_themes
+        themes = {
+            key: info
+            for key, info in all_themes.items()
+            if self.show_system or info["user"] or key == self.current
+        }
+        self.generation += 1
+        generation = self.generation
+
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_homogeneous(True)
+        flow.set_min_children_per_line(2)
+        flow.set_max_children_per_line(4)
+        flow.set_column_spacing(10)
+        flow.set_row_spacing(10)
+        flow.set_valign(Gtk.Align.START)
+        flow.set_margin_top(16)
+        flow.set_margin_bottom(16)
+        flow.set_margin_start(16)
+        flow.set_margin_end(16)
+
+        self.cards = []
+        for key in sorted(themes, key=lambda k: themes[k]["name"].casefold()):
+            card = ThemeCard(themes[key], self.apply)
+            card.set_active(key == self.current)
+            flow.insert(card, -1)
+            self.cards.append((themes[key], card))
+
+        self.scroller.set_child(flow)
+        self._update_subtitle()
+        self._fill_previews(0, generation)
+        self.update_color_bar()
+
+    def _fill_previews(self, index, generation):
+        """Load preview images a few at a time so the window stays responsive."""
+        if generation != self.generation or index >= len(self.cards):
+            return False
+        theme, card = self.cards[index]
+        card.set_preview(theme_paintables(theme))
+        if index + 1 < len(self.cards):
+            GLib.timeout_add(10, self._fill_previews, index + 1, generation)
+        return False
+
+    # -- folder colors -------------------------------------------------------
+
+    def _swatch(self, preview_path, label, active, on_click):
+        button = Gtk.Button()
+        button.add_css_class("swatch")
+        button.set_size_request(40, 40)
+        button.set_tooltip_text(label)
+        if active:
+            button.add_css_class("active")
+
+        if preview_path and os.path.isfile(preview_path):
+            try:
+                image = Gtk.Image.new_from_file(preview_path)
+                image.set_pixel_size(30)
+            except GLib.Error:
+                image = Gtk.Image.new_from_icon_name("folder")
+                image.set_pixel_size(30)
+        else:
+            image = Gtk.Image.new_from_icon_name("folder")
+            image.set_pixel_size(30)
+
+        button.set_child(image)
+        button.connect("clicked", lambda *_: on_click())
+        return button
+
+    def update_color_bar(self):
+        child = self.color_content.get_first_child()
+        while child is not None:
+            self.color_content.remove(child)
+            child = self.color_content.get_first_child()
+
+        theme = self.theme_by_id.get(self.current)
+        if theme is None:
+            self.color_theme.set_text("")
+            note = Gtk.Label(label="Current theme not found.")
+            note.add_css_class("subtitle")
+            note.set_halign(Gtk.Align.START)
+            self.color_content.append(note)
+            return
+
+        info = folder_color_info(theme)
+        if info is None:
+            self.color_theme.set_text(f"{theme['name']} — not switchable")
+            note = Gtk.Label(
+                label="This theme has its folder colors baked in and cannot be recolored in place."
+            )
+            note.add_css_class("subtitle")
+            note.set_halign(Gtk.Align.START)
+            self.color_content.append(note)
+            return
+
+        current = info["current"]
+        current_label = (
+            _pretty_color(current) if current != "default" else "Default"
+        )
+        self.color_theme.set_text(f"{theme['name']} · {current_label}")
+
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_min_children_per_line(3)
+        flow.set_max_children_per_line(18)
+        flow.set_column_spacing(6)
+        flow.set_row_spacing(6)
+        flow.set_halign(Gtk.Align.START)
+
+        default_label = "Default"
+        if info["default"]:
+            default_label = f"Default ({_pretty_color(info['default'])})"
+        flow.insert(
+            self._swatch(
+                info["default_preview"],
+                default_label,
+                current == "default",
+                lambda: self.apply_color(theme, "default"),
+            ),
+            -1,
+        )
+
+        for color in info["colors"]:
+            flow.insert(
+                self._swatch(
+                    info["previews"].get(color),
+                    _pretty_color(color),
+                    current == color,
+                    lambda c=color: self.apply_color(theme, c),
+                ),
+                -1,
+            )
+
+        self.color_content.append(flow)
+
+    def apply_color(self, theme, color):
+        try:
+            apply_folder_color(theme, color)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.color_theme.set_text(f"Could not change folder color: {error}")
+            return
+        self.update_color_bar()
+
+    # -- applying ------------------------------------------------------------
+
+    def _update_subtitle(self):
+        info = self.theme_by_id.get(self.current)
+        label = info["name"] if info else self.current or "unknown"
+        self.subtitle.set_text(f"Current: {label}")
+
+    def apply(self, theme):
+        if theme["id"] == self.current:
+            return
+        try:
+            apply_theme(theme["id"])
+        except (subprocess.SubprocessError, OSError) as error:
+            self.subtitle.set_text(f"Could not apply theme: {error}")
+            return
+        self.current = theme["id"]
+        for theme_info, card in self.cards:
+            card.set_active(theme_info["id"] == self.current)
+        self.subtitle.set_text(f"Current: {theme['name']}")
+        self.update_color_bar()
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.window = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = Window(self)
+        self.window.present()
+
+
+# ---------------------------------------------------------------------------- cli
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="icon-theme-switcher",
+        description=(
+            "Switch GNOME icon themes and folder colors. "
+            "Run without arguments to open the graphical picker."
+        ),
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument(
+        "--list",
+        action="store_true",
+        help="list installed icon themes",
+    )
+    actions.add_argument(
+        "--set",
+        metavar="THEME",
+        help="apply the icon theme THEME",
+    )
+    actions.add_argument(
+        "--colors",
+        metavar="THEME",
+        help="list the folder colors available in THEME",
+    )
+    actions.add_argument(
+        "--set-color",
+        nargs=2,
+        metavar=("THEME", "COLOR"),
+        help="set folder COLOR for icon theme THEME (use 'default' to restore)",
+    )
+    return parser
+
+
+def main(argv=None):
+    options = build_parser().parse_args(argv)
+    themes = load_themes()
+
+    if options.list:
+        active = current_theme()
+        for key in sorted(themes, key=lambda k: themes[k]["name"].casefold()):
+            marker = "*" if key == active else " "
+            print(f"{marker} {key:<32} {themes[key]['name']}")
+        return 0
+
+    if options.set:
+        try:
+            apply_theme(options.set)
+        except subprocess.SubprocessError as error:
+            print(f"failed: {error}", file=sys.stderr)
+            return 1
+        return 0
+
+    if options.colors is not None:
+        theme = themes.get(options.colors)
+        if theme is None:
+            print(f"unknown theme: {options.colors}", file=sys.stderr)
+            return 2
+        info = folder_color_info(theme)
+        if info is None:
+            print(f"{options.colors}: no switchable folder colors")
+            return 0
+        print(f"adapter: {info['adapter']}")
+        print(f"current: {info['current']}")
+        print(f"default: {info['default'] or 'default'}")
+        print("colors : " + " ".join(info["colors"]))
+        return 0
+
+    if options.set_color is not None:
+        theme_id, color = options.set_color
+        theme = themes.get(theme_id)
+        if theme is None:
+            print(f"unknown theme: {theme_id}", file=sys.stderr)
+            return 2
+        try:
+            apply_folder_color(theme, color)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"failed: {error}", file=sys.stderr)
+            return 1
+        print(f"{theme_id}: folder color -> {color}")
+        return 0
+
+    app = App()
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
